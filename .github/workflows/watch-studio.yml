@@ -1,0 +1,95 @@
+name: Watch Studio
+
+# Studio checked from outside the NAS every few minutes, so an outage is heard of even when the NAS itself is the
+# problem. When Studio stops answering an issue opens and mentions the owner (GitHub emails them), and it closes when
+# Studio answers again: one note each way, not one every five minutes. Studio's answer also says when the NAS is low
+# on space (Studio v0.227.0 and later), which opens an issue of its own. Nothing here can reach inside Studio.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+    # Once a month a one-line note is written here: GitHub switches off scheduled checks in a public repository after
+    # sixty days without a change to it.
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: watch-studio
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Ask Studio
+        id: ask
+        run: |
+          # Three tries a minute apart, so the half minute an update takes to restart is never called an outage.
+          state=down
+          space=unknown
+          for try in 1 2 3; do
+            body="$(curl -fsS --max-time 20 https://studio.devsmarketingmind.in/api/health 2>/dev/null || true)"
+            if printf '%s' "$body" | grep -q '"ok":true'; then
+              state=up
+              space="$(printf '%s' "$body" | sed -n 's/.*"space":"\([a-z]*\)".*/\1/p')"
+              space="${space:-unknown}"
+              break
+            fi
+            if [ "$try" -lt 3 ]; then sleep 60; fi
+          done
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "space=$space" >> "$GITHUB_OUTPUT"
+          echo "Studio is $state; space: $space"
+
+      - name: Say so when it changes
+        uses: actions/github-script@v7
+        env:
+          STATE: ${{ steps.ask.outputs.state }}
+          SPACE: ${{ steps.ask.outputs.space }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const now = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
+            async function track(label, bad, title, body, back) {
+              const open = (await github.rest.issues.listForRepo({ owner, repo, state: "open", labels: label, per_page: 1 })).data[0];
+              if (bad && !open) await github.rest.issues.create({ owner, repo, title, body, labels: [label] });
+              if (!bad && open) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: open.number, body: back });
+                await github.rest.issues.update({ owner, repo, issue_number: open.number, state: "closed" });
+              }
+            }
+            await track(
+              "studio-down",
+              process.env.STATE === "down",
+              `Studio isn't answering (${now} IST)`,
+              `@Jatin-Dhir Studio stopped answering at about ${now} IST.\n\nIn DSM: Storage Manager (is the volume full?), then Container Manager, the studio container (Start it, or read its Log).\n\nThis closes by itself when Studio answers again.`,
+              `@Jatin-Dhir Studio is answering again (${now} IST).`,
+            );
+            if (process.env.STATE === "up") {
+              await track(
+                "nas-space",
+                process.env.SPACE === "low" || process.env.SPACE === "critical",
+                `The NAS is running out of space (${now} IST)`,
+                `@Jatin-Dhir Studio says the NAS is ${process.env.SPACE === "critical" ? "almost full" : "low on space"}. When it fills, Studio stops and nothing new can be saved. Settings, Health in Studio shows how much is left.\n\nThis closes by itself when there is room again.`,
+                `@Jatin-Dhir The NAS has room again (${now} IST).`,
+              );
+            }
+
+      - name: Keep the check switched on
+        if: github.event.schedule == '17 3 1 * *'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const path = ".github/watch-alive.txt";
+            let sha;
+            try {
+              sha = (await github.rest.repos.getContent({ owner, repo, path })).data.sha;
+            } catch {}
+            const text = `Studio watched until at least ${new Date().toISOString().slice(0, 10)}.\n`;
+            await github.rest.repos.createOrUpdateFileContents({ owner, repo, path, sha, message: "Watch Studio: still watching", content: Buffer.from(text).toString("base64") });
